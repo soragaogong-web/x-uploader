@@ -23,7 +23,7 @@ import requests
 from chat_xdk import Chat, detect_image_dimensions, detect_mime_type, guesses_remaining
 
 # X Chat(myfansDM)の送信係と同じ部品を使う
-from xchat import X, conv_key, find_conv, gas, mask, public_keys, to_jpeg, upload_chat_media, url_entities
+from xchat import X, conv_key, gas, mask, public_keys, to_jpeg, upload_chat_media, url_entities
 
 RUN_LIMIT_SEC = 50 * 60      # 1回の起動で動く最長時間(GitHub の上限より短く)
 IDLE_LIMIT_SEC = 8 * 60      # 予定がこの時間なかったら終わる
@@ -99,19 +99,38 @@ class Account:
         chat.set_identity(uid, ver)
         self.chat = chat
 
+    def conv_ids(self):
+        """このアカウントの会話の一覧(全部のページ)。会話が100個を超えると1ページに収まらないので、続きも読む"""
+        if self.convs is None:
+            ids, token = [], None
+            for _ in range(20):  # 最大2000件
+                params = {"max_results": 100}
+                if token:
+                    params["pagination_token"] = token
+                page = self.x.get("/2/chat/conversations", params)
+                ids += [str(c.get("id") or c.get("conversation_id") or "").replace(":", "-") for c in page.get("data") or []]
+                token = (page.get("meta") or {}).get("next_token")
+                if not token:
+                    break
+            self.convs = ids
+        return self.convs
+
     def group(self, want):
         """グループ(g数字)の会話IDと鍵"""
-        if want in self.resolved:
-            conv, ids = self.resolved[want]
-        else:
-            conv, ids = self.resolved[want] = find_conv(self.x, want)
+        if want not in self.resolved:
+            digits = re.sub(r"\D", "", want or "")
+            ids = self.conv_ids()
+            conv = next((c for c in ids if digits and digits in c), (want or "").replace(":", "-"))
+            self.resolved[want] = (conv, ids)
+        conv, ids = self.resolved[want]
         if conv in self.keys:
             return conv, self.keys[conv]
-        if conv not in ids:
-            raise RuntimeError("このアカウントの会話の一覧にグループが見つかりません(グループに入っているか確認)")
         try:
+            # 一覧に見つからなくても、入っていれば鍵は取れるので、まず試す
             k = conv_key(self.x, self.chat, conv)
-        except RuntimeError:
+        except Exception:  # noqa: BLE001
+            if conv not in ids:
+                raise RuntimeError(f"このアカウントの会話の一覧({len(ids)}件)にグループが見つかりません。このアカウントがグループに入っているか確認してください")
             raise RuntimeError("グループの会話の鍵が見つかりません(このアカウントがグループに入っているか、アプリでグループを一度開いてみてください)")
         self.keys[conv] = k
         return conv, k
