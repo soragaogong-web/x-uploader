@@ -23,13 +23,60 @@ import requests
 from chat_xdk import Chat, detect_image_dimensions, detect_mime_type, guesses_remaining
 
 # X Chat(myfansDM)の送信係と同じ部品を使う
-from xchat import X, conv_key, gas, mask, public_keys, to_jpeg, upload_chat_media, url_entities
+from xchat import X, gas, mask, public_keys, signing_keys_for, to_jpeg, upload_chat_media, url_entities
 
 RUN_LIMIT_SEC = 50 * 60      # 1回の起動で動く最長時間(GitHub の上限より短く)
 IDLE_LIMIT_SEC = 8 * 60      # 予定がこの時間なかったら終わる
 POLL_SEC = 60                # GAS に新しい予定を聞きに行く間隔
 CLAIM_AHEAD_SEC = 10 * 60    # この先何秒以内に送る予定を受け取るか
 MAX_MEDIA_BYTES = 300 * 1024 * 1024
+
+
+def conv_key(x, chat, conv, max_pages=30):
+    """グループの会話の鍵(いちばん新しいもの)を取り出す。
+    やりとりが多いグループでは、鍵の情報が古いページにあるので、見つかるまで最大 max_pages ページ(3000件)さかのぼる"""
+    key_events, seen, encoded, senders, token = [], set(), [], set(), None
+    for _ in range(max_pages):
+        params = {"max_results": 100,
+                  "chat_message_event.fields": "conversation_id,created_at,encoded_event,id,sender_id"}
+        if token:
+            params["pagination_token"] = token
+        page = x.get(f"/2/chat/conversations/{conv}/events", params)
+        meta = page.get("meta") or {}
+        new = [e for e in (meta.get("conversation_key_events") or []) if str(e) not in seen]
+        for e in new:
+            seen.add(str(e))
+        key_events += new
+        for e in page.get("data") or []:
+            if e.get("encoded_event") and len(encoded) < 200:
+                encoded.append(e["encoded_event"])
+            if e.get("sender_id"):
+                senders.add(str(e["sender_id"]))
+        if new:
+            try:
+                keys = (chat.extract_conversation_keys(key_events) or {}).get("keys") or {}
+            except Exception:  # noqa: BLE001
+                keys = {}
+            if keys:
+                ver = max(keys, key=lambda v: int(v) if str(v).isdigit() else 0)
+                return bytes(keys[ver]), str(ver)
+        token = meta.get("next_token")
+        if not token:
+            break
+    keys = {}
+    if key_events or encoded:
+        try:
+            sk = signing_keys_for(x, chat, senders)
+            if sk:
+                chat.set_signing_keys(sk)
+            r = chat.decrypt_events(key_events + encoded, sk or None)
+            keys = ((r or {}).get("conversation_keys") or {}).get("keys") or {}
+        except Exception:  # noqa: BLE001
+            keys = {}
+    if not keys:
+        raise RuntimeError("no conversation key")
+    ver = max(keys, key=lambda v: int(v) if str(v).isdigit() else 0)
+    return bytes(keys[ver]), str(ver)
 
 
 class Account:
